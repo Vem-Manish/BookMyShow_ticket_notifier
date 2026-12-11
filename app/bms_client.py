@@ -5,6 +5,7 @@ and decrypt real-time seat layouts.
 """
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 import json
 import logging
@@ -111,6 +112,7 @@ class BMSClient:
         self.client = self._create_client()
         self._cinema_slug_cache: Dict[str, str] = dict(POPULAR_CINEMAS_MAP)
         self._cinema_format_cache: Dict[str, Dict[str, Any]] = {}
+        self._city_movies_cache: Dict[str, Dict[str, Any]] = {}
 
     def _create_client(self) -> primp.Client:
         proxy = os.getenv("BMS_PROXY") or os.getenv("HTTPS_PROXY") or os.getenv("HTTP_PROXY")
@@ -171,7 +173,8 @@ class BMSClient:
 
     def _extract_movies_from_html(self, html_text: str, is_upcoming: bool = False) -> List[Dict[str, Any]]:
         """Extract movie entries from BMS explore page ld+json and anchor links."""
-        movies: List[Dict[str, Any]] = []
+        ld_movies: List[Dict[str, Any]] = []
+        link_movies: List[Dict[str, Any]] = []
 
         # 1. Try application/ld+json schema extraction (gives exact official movie titles)
         matches = re.findall(r'<script\s+type="application/ld\+json">(.*?)</script>', html_text, re.DOTALL)
@@ -187,7 +190,7 @@ class BMSClient:
                         movie_slug = parts[-2] if len(parts) >= 2 else name.lower().replace(" ", "-")
 
                         if name and event_code:
-                            movies.append({
+                            ld_movies.append({
                                 "title": name,
                                 "slug": movie_slug,
                                 "event_code": event_code,
@@ -202,7 +205,7 @@ class BMSClient:
         for domain, rel_path, movie_slug, event_code in link_matches:
             full_url = f"https://in.bookmyshow.com{rel_path}"
             pretty_title = " ".join(word.capitalize() for word in movie_slug.split("-") if word)
-            movies.append({
+            link_movies.append({
                 "title": pretty_title,
                 "slug": movie_slug,
                 "event_code": event_code,
@@ -210,35 +213,143 @@ class BMSClient:
                 "is_upcoming": is_upcoming,
             })
 
-        return movies
+        return ld_movies + link_movies
 
-    def get_movies(self, city_slug: str = "hyderabad") -> List[Dict[str, Any]]:
-        """Fetch live movies playing or upcoming in a given city."""
-        url = f"https://in.bookmyshow.com/explore/movies-{city_slug}"
-        res = self.client.get(url, headers=DEFAULT_HEADERS)
-        if res.status_code != 200:
-            raise RuntimeError(f"Failed to fetch movies for {city_slug}: HTTP {res.status_code}")
-
-        movies: List[Dict[str, Any]] = self._extract_movies_from_html(res.text, is_upcoming=False)
-
-        # Also pull upcoming releases in the city so users can set drop alerts early
+    def _get_major_city_cinemas(self, city_slug: str) -> List[Dict[str, str]]:
+        """Return 2 major multiplexes in the city to discover movies playing across town."""
+        if city_slug == "hyderabad":
+            return [
+                {"code": "AMBH", "slug": "amb-cinemas-gachibowli"},
+                {"code": "PRSD", "slug": "prasads-multiplex-hyderabad"},
+            ]
         try:
-            upcoming_url = f"https://in.bookmyshow.com/explore/upcoming-movies-{city_slug}"
-            up_res = self.client.get(upcoming_url, headers=DEFAULT_HEADERS)
-            if up_res.status_code == 200:
-                movies.extend(self._extract_movies_from_html(up_res.text, is_upcoming=True))
-        except Exception as e:
-            logger.debug(f"Upcoming movies fetch skipped for {city_slug}: {e}")
+            cinemas = self.get_cinemas(city_slug)
+            preferred = [
+                c for c in cinemas
+                if any(k in c["name"].lower() for k in ["pvr", "inox", "cinepolis", "imax", "amb", "multiplex"])
+            ]
+            pool = preferred if preferred else cinemas
+            return [{"code": c["code"], "slug": c["slug"]} for c in pool[:2]]
+        except Exception:
+            return []
 
-        # Deduplicate by event_code and avoid duplicate format-variant slugs for the same title
+    def get_movies(self, city_slug: str = "hyderabad", date_code: Optional[str] = None) -> List[Dict[str, Any]]:
+        """
+        Fetch live movies playing or upcoming in a given city.
+        Combines BMS explore/home/upcoming pages with major multiplex schedules so
+        movies open in other theatres (even if BMS blocks explore pages on cloud IPs) are always discovered.
+        """
+        cache_key = f"{city_slug}:{date_code or ''}"
+        cached = self._city_movies_cache.get(cache_key)
+        if cached and (datetime.now() - cached["ts"]).total_seconds() < 300:
+            return cached["movies"]
+
+        headers = dict(DEFAULT_HEADERS)
+        headers["Referer"] = f"https://in.bookmyshow.com/explore/home/{city_slug}"
+
+        explore_pages = [
+            (f"https://in.bookmyshow.com/explore/movies-{city_slug}", False),
+            (f"https://in.bookmyshow.com/explore/upcoming-movies-{city_slug}", True),
+            (f"https://in.bookmyshow.com/explore/home/{city_slug}", False),
+        ]
+
+        ld_and_primary: List[Dict[str, Any]] = []
+        explore_ok = False
+        rotated_once = False
+
+        for url, is_up in explore_pages:
+            try:
+                res = self.client.get(url, headers=headers)
+                if res.status_code in [403, 429, 503] and not rotated_once:
+                    rotated_once = True
+                    self.client = self._create_client()
+                    res = self.client.get(url, headers=headers)
+                if res.status_code == 200:
+                    explore_ok = True
+                    ld_and_primary.extend(self._extract_movies_from_html(res.text, is_upcoming=is_up))
+            except Exception as e:
+                logger.debug(f"Explore fetch skipped for {url}: {e}")
+
+        # Always scan major multiplexes when date_code is given or when explore pages are blocked/empty
+        multiplex_movies: List[Dict[str, Any]] = []
+        if date_code or not explore_ok or len(ld_and_primary) < 5:
+            cinemas = self._get_major_city_cinemas(city_slug)
+            dates_to_scan: List[str] = []
+            if date_code:
+                dates_to_scan.append(date_code)
+            if not explore_ok or not date_code:
+                today = datetime.now()
+                for offset in (0, 7):
+                    d_str = (today + timedelta(days=offset)).strftime("%Y%m%d")
+                    if d_str not in dates_to_scan:
+                        dates_to_scan.append(d_str)
+
+            def _scan_venue(venue: Dict[str, str], d_code: str):
+                try:
+                    return self.get_cinema_showtimes(
+                        city_slug=city_slug,
+                        venue_code=venue["code"],
+                        date_code=d_code,
+                        venue_slug=venue["slug"],
+                        include_predictions=False,
+                    )
+                except Exception:
+                    return {}
+
+            tasks = [(v, d) for v in cinemas for d in dates_to_scan]
+            if tasks:
+                with ThreadPoolExecutor(max_workers=min(4, len(tasks))) as pool:
+                    for c_res in pool.map(lambda args: _scan_venue(*args), tasks):
+                        if c_res and c_res.get("is_open"):
+                            for m in c_res.get("movies", []):
+                                title = (m.get("title") or "").strip()
+                                if not title:
+                                    continue
+                                fmts = m.get("formats", [])
+                                ev_code = next((f.get("event_code") for f in fmts if f.get("event_code")), "")
+                                slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
+                                multiplex_movies.append({
+                                    "title": title,
+                                    "slug": slug,
+                                    "event_code": ev_code or f"MV_{slug}",
+                                    "url": f"https://in.bookmyshow.com/{city_slug}/movies/{slug}/{ev_code}" if ev_code else "",
+                                    "is_upcoming": False,
+                                })
+
+        # Combine multiplex exact titles first with explore movies, then deduplicate cleanly
+        combined = multiplex_movies + ld_and_primary
+        if not combined and not explore_ok:
+            raise RuntimeError(f"Failed to fetch movies for {city_slug} from BookMyShow.")
+
         seen_codes = set()
+        seen_titles = set()
+        base_slugs = set()
         unique_movies: List[Dict[str, Any]] = []
-        for m in movies:
-            code = m["event_code"]
-            if code not in seen_codes:
-                seen_codes.add(code)
-                unique_movies.append(m)
+        format_suffixes = ("-2d", "-3d", "-4dx", "-imax-3d", "-imax-2d", "-imax", "-msinfinity-vsn-3d", "-dolby-cinema")
 
+        for m in combined:
+            code = m.get("event_code", "")
+            norm_title = re.sub(r"[^a-z0-9]+", " ", (m.get("title") or "").lower()).strip()
+            slug = (m.get("slug") or "").lower()
+
+            if not norm_title:
+                continue
+            if code and code in seen_codes:
+                continue
+            if norm_title in seen_titles:
+                continue
+            # Skip redundant child-format HTML links like "avengers-doomsday-3d" when "avengers-doomsday" exists
+            if any(slug.endswith(suf) and slug[:-len(suf)] in base_slugs for suf in format_suffixes):
+                continue
+
+            if code:
+                seen_codes.add(code)
+            seen_titles.add(norm_title)
+            if slug:
+                base_slugs.add(slug)
+            unique_movies.append(m)
+
+        self._city_movies_cache[cache_key] = {"ts": datetime.now(), "movies": unique_movies}
         return unique_movies
 
     def get_cinemas(self, city_slug: str = "hyderabad") -> List[Dict[str, Any]]:

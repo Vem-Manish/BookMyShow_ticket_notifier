@@ -5,7 +5,7 @@ SeatWatch FastAPI Application Entry Point
 import os
 from contextlib import asynccontextmanager
 from typing import Any, Dict, Optional
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -54,6 +54,16 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def add_no_cache_headers(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path == "/" or request.url.path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["Expires"] = "0"
+    return response
 
 bms_client = BMSClient()
 notifier = TelegramNotifier()
@@ -111,9 +121,12 @@ def get_regions():
 
 
 @app.get("/api/movies")
-def get_movies(city_slug: str = Query("hyderabad")):
+def get_movies(
+    city_slug: str = Query("hyderabad"),
+    date_code: Optional[str] = Query(None)
+):
     try:
-        movies = bms_client.get_movies(city_slug=city_slug)
+        movies = bms_client.get_movies(city_slug=city_slug, date_code=date_code)
         return {"city_slug": city_slug, "movies": movies}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))

@@ -693,15 +693,21 @@ function buildUnscheduledDropFormats(title, eventCode, cinemaShowtimes) {
   return formats;
 }
 
-async function getCityMoviesCached(citySlug) {
-  if (cachedCityMovies[citySlug]) {
-    return cachedCityMovies[citySlug];
+async function getCityMoviesCached(citySlug, dateCode = "") {
+  const key = `${citySlug}_${dateCode || "now"}`;
+  if (cachedCityMovies[key] && cachedCityMovies[key].length > 0) {
+    return cachedCityMovies[key];
   }
   try {
-    const res = await fetch(`/api/movies?city_slug=${encodeURIComponent(citySlug)}`);
+    const qs = new URLSearchParams({ city_slug: citySlug });
+    if (dateCode) qs.set("date_code", dateCode);
+    const res = await fetch(`/api/movies?${qs.toString()}`);
+    if (!res.ok) return [];
     const data = await res.json();
     const list = data.movies || [];
-    cachedCityMovies[citySlug] = list;
+    if (list.length > 0) {
+      cachedCityMovies[key] = list;
+    }
     return list;
   } catch (e) {
     return [];
@@ -746,7 +752,7 @@ async function onCinemaOrDateChanged() {
     const url = `/api/cinema_showtimes?city_slug=${selectedCitySlug}&venue_code=${selectedVenueCode}&date_code=${dateCode}&venue_slug=${selectedVenueSlug}`;
     const [showRes, cityMovies] = await Promise.all([
       fetch(url),
-      getCityMoviesCached(selectedCitySlug)
+      getCityMoviesCached(selectedCitySlug, dateCode)
     ]);
     const data = await showRes.json();
     cachedCinemaShowtimes = data;
@@ -880,7 +886,8 @@ function onCustomMovieInput() {
     title = slug.split("-").filter(Boolean).map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(" ");
   } else {
     // Check if the typed name matches a cached city movie to grab its official event_code
-    const cityList = cachedCityMovies[selectedCitySlug] || [];
+    const dateCode = (document.getElementById("target-date-input")?.value || "").replace(/-/g, "");
+    const cityList = cachedCityMovies[`${selectedCitySlug}_${dateCode || "now"}`] || cachedCityMovies[`${selectedCitySlug}_now`] || [];
     const exactCityMatch = cityList.find(m => m.title.toLowerCase() === raw.toLowerCase());
     if (exactCityMatch) {
       title = exactCityMatch.title;
