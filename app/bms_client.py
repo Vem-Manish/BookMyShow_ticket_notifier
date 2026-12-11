@@ -5,7 +5,6 @@ and decrypt real-time seat layouts.
 """
 
 import base64
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 import json
 import logging
@@ -284,9 +283,10 @@ class BMSClient:
                     if d_str not in dates_to_scan:
                         dates_to_scan.append(d_str)
 
-            def _scan_venue(venue: Dict[str, str], d_code: str):
+            tasks = [(v, d) for v in cinemas for d in dates_to_scan]
+            for venue, d_code in tasks:
                 try:
-                    return self.get_cinema_showtimes(
+                    c_res = self.get_cinema_showtimes(
                         city_slug=city_slug,
                         venue_code=venue["code"],
                         date_code=d_code,
@@ -294,27 +294,22 @@ class BMSClient:
                         include_predictions=False,
                     )
                 except Exception:
-                    return {}
-
-            tasks = [(v, d) for v in cinemas for d in dates_to_scan]
-            if tasks:
-                with ThreadPoolExecutor(max_workers=min(4, len(tasks))) as pool:
-                    for c_res in pool.map(lambda args: _scan_venue(*args), tasks):
-                        if c_res and c_res.get("is_open"):
-                            for m in c_res.get("movies", []):
-                                title = (m.get("title") or "").strip()
-                                if not title:
-                                    continue
-                                fmts = m.get("formats", [])
-                                ev_code = next((f.get("event_code") for f in fmts if f.get("event_code")), "")
-                                slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
-                                multiplex_movies.append({
-                                    "title": title,
-                                    "slug": slug,
-                                    "event_code": ev_code or f"MV_{slug}",
-                                    "url": f"https://in.bookmyshow.com/{city_slug}/movies/{slug}/{ev_code}" if ev_code else "",
-                                    "is_upcoming": False,
-                                })
+                    c_res = {}
+                if c_res and c_res.get("is_open"):
+                    for m in c_res.get("movies", []):
+                        title = (m.get("title") or "").strip()
+                        if not title:
+                            continue
+                        fmts = m.get("formats", [])
+                        ev_code = next((f.get("event_code") for f in fmts if f.get("event_code")), "")
+                        slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
+                        multiplex_movies.append({
+                            "title": title,
+                            "slug": slug,
+                            "event_code": ev_code or f"MV_{slug}",
+                            "url": f"https://in.bookmyshow.com/{city_slug}/movies/{slug}/{ev_code}" if ev_code else "",
+                            "is_upcoming": False,
+                        })
 
         # Combine multiplex exact titles first with explore movies, then deduplicate cleanly
         combined = multiplex_movies + ld_and_primary
