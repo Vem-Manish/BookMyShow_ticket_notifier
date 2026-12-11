@@ -635,7 +635,7 @@ function buildUnscheduledDropFormats(title, eventCode, cinemaShowtimes) {
       dimension: "Any",
       event_code: eventCode || "",
       screen: "ANY SCREEN",
-      attributes: "Alert when any language or screen opens (Recommended)",
+      attributes: "Matches any language, 2D, 3D, Dolby, IMAX, or standard screen (Recommended)",
       tags: [],
       is_wait_for_drop: true,
       shows: []
@@ -969,6 +969,9 @@ function renderFormats(formats) {
   const container = document.getElementById("formats-cards-container");
   container.innerHTML = "";
   const seatMapSection = document.getElementById("seat-map-section");
+  const badgeEl = document.getElementById("selected-format-badge");
+
+  document.getElementById("selected-screen-filter").value = "ALL";
 
   if (formats === null) {
     container.innerHTML = `
@@ -980,6 +983,7 @@ function renderFormats(formats) {
     document.getElementById("selected-format-name").value = "";
     document.getElementById("selected-session-id").value = "";
     document.getElementById("selected-showtime-str").value = "";
+    if (badgeEl) badgeEl.textContent = "Select a movie first";
     if (seatMapSection) seatMapSection.classList.add("hidden");
     return;
   }
@@ -1079,7 +1083,11 @@ function renderFormats(formats) {
         </div>
       `;
     } else {
-      const predictedTags = (f.tags && f.tags.length > 0) ? f.tags : (f.attributes && f.attributes !== 'Standard' && f.attributes !== 'Alert when any format opens' ? [f.attributes] : []);
+      const predictedTags = (f.tags && f.tags.length > 0)
+        ? f.tags
+        : (!f.is_wait_for_drop && f.attributes && f.attributes !== 'Standard' && !f.attributes.startsWith('Alert ')
+            ? [f.attributes]
+            : []);
       let unopenedTagsHtml = "";
       if (predictedTags.length > 0) {
         unopenedTagsHtml = `
@@ -1108,8 +1116,8 @@ function renderFormats(formats) {
             </span>
           </div>
           ${unopenedTagsHtml}
-          <button type="button" class="unopened-target-btn" onclick="event.stopPropagation(); selectFormat(selectedMovieObj.formats[${fIdx}], document.getElementById('format-card-${fIdx}'), 0, false); if (window.playCinemaSound) playCinemaSound('click');">
-            <i class="fa-solid fa-bell"></i> Target this format for opening alert
+          <button type="button" class="unopened-target-btn" data-fmt-name="${f.format_name}" onclick="event.stopPropagation(); selectFormat(selectedMovieObj.formats[${fIdx}], document.getElementById('format-card-${fIdx}'), 0, false); if (window.playCinemaSound) playCinemaSound('click');">
+            <i class="fa-solid fa-bell"></i> Select ${f.format_name}
           </button>
         </div>
       `;
@@ -1166,6 +1174,9 @@ function onTagFilterClicked(event, fIdx, tag) {
   );
 
   if (matchingShows.length > 0) {
+    selectedFormatObj = formatObj;
+    document.getElementById("selected-event-code").value = formatObj.event_code || "";
+    document.getElementById("selected-format-name").value = formatObj.format_name || "";
     document.getElementById("selected-session-id").value = "ALL";
     document.getElementById("selected-showtime-str").value = `All ${tag} Shows (${matchingShows.length})`;
 
@@ -1186,13 +1197,33 @@ function onTagFilterClicked(event, fIdx, tag) {
     const seatMapSection = document.getElementById("seat-map-section");
     if (seatMapSection) seatMapSection.classList.remove("hidden");
 
+    updateSelectedFormatBadge();
     loadLiveSeatMap(matchingShows[0].session_id, matchingShows[0].screen);
     showAlert(`🎯 Screen filter set to "${tag}"! Monitoring all ${matchingShows.length} ${tag} shows.`, "success");
   }
 }
 
+function updateSelectedFormatBadge() {
+  const badgeEl = document.getElementById("selected-format-badge");
+  if (!badgeEl) return;
+  const fmtName = document.getElementById("selected-format-name")?.value || "";
+  const screenFilter = document.getElementById("selected-screen-filter")?.value || "ALL";
+  if (!fmtName) {
+    badgeEl.textContent = "Select exact format & language";
+    return;
+  }
+  const screenText = (screenFilter && screenFilter !== "ALL") ? ` • Screen: ${screenFilter}` : "";
+  badgeEl.innerHTML = `<i class="fa-solid fa-circle-check" style="color:var(--neon-emerald);margin-right:4px"></i> Active: <strong>${fmtName}${screenText}</strong>`;
+}
+
 function onUnopenedScreenFilterClicked(event, fIdx, tag, btn) {
   event.stopPropagation();
+  const formatObj = selectedMovieObj.formats[fIdx];
+  const cardElement = document.getElementById(`format-card-${fIdx}`);
+
+  // Always select the owning format card first so format_filter stays in sync
+  selectFormat(formatObj, cardElement, 0, false);
+
   document.getElementById("selected-screen-filter").value = tag;
   const parent = btn.parentElement;
   parent.querySelectorAll(".unopened-tag-pill").forEach(b => {
@@ -1200,10 +1231,10 @@ function onUnopenedScreenFilterClicked(event, fIdx, tag, btn) {
   });
   btn.classList.add("active");
 
-  const formatObj = selectedMovieObj.formats[fIdx];
+  updateSelectedFormatBadge();
   const screenParam = tag === "ALL" ? (formatObj.screen || "") : tag;
   loadLiveSeatMap("", screenParam);
-  showAlert(tag === "ALL" ? "Monitoring all screens when bookings open!" : `Targeting ${tag} screens only when bookings open!`, "success");
+  showAlert(tag === "ALL" ? `Monitoring ${formatObj.format_name} across all screens when bookings open!` : `Targeting ${formatObj.format_name} (${tag} screens only)!`, "success");
 }
 
 function onShowtimePillClicked(event, fIdx, sIdx) {
@@ -1231,6 +1262,15 @@ function selectFormat(formatObj, cardElement, showIdx = 0, isAll = false) {
 
   document.getElementById("selected-event-code").value = formatObj.event_code || "";
   document.getElementById("selected-format-name").value = formatObj.format_name || "";
+
+  // Update visual CTA labels across unopened/drop cards so active choice is unmistakable
+  document.querySelectorAll(".unopened-target-btn").forEach(btn => {
+    const labelName = btn.getAttribute("data-fmt-name") || "Format";
+    const isParentSelected = cardElement && cardElement.contains(btn);
+    btn.innerHTML = isParentSelected
+      ? `<i class="fa-solid fa-circle-check"></i> Selected: ${labelName}`
+      : `<i class="fa-solid fa-bell"></i> Select ${labelName}`;
+  });
 
   const seatMapSection = document.getElementById("seat-map-section");
   const directLink = document.getElementById("bms-direct-seat-link");
@@ -1265,13 +1305,20 @@ function selectFormat(formatObj, cardElement, showIdx = 0, isAll = false) {
       loadLiveSeatMap(chosenShow.session_id, chosenShow.screen);
     }
   } else {
-    // Unopened future date or format without sessions: show verified reference layout!
+    // Unopened future date or format without sessions: reset screen filter to ALL for this card
     document.getElementById("selected-session-id").value = "";
     document.getElementById("selected-showtime-str").value = "";
+    document.getElementById("selected-screen-filter").value = "ALL";
+    if (cardElement) {
+      cardElement.querySelectorAll(".unopened-tag-pill").forEach((pill, idx) => {
+        pill.classList.toggle("active", idx === 0);
+      });
+    }
     if (directLink) directLink.classList.add("hidden");
     if (seatMapSection) seatMapSection.classList.remove("hidden");
     loadLiveSeatMap("", formatObj.screen || "");
   }
+  updateSelectedFormatBadge();
 }
 
 function selectUnopenedFormat(fmtName, btnElement) {
@@ -1584,7 +1631,7 @@ async function createMonitorHandler() {
 
   const eventCode = document.getElementById("selected-event-code").value;
   const sessionId = document.getElementById("selected-session-id").value;
-  const formatName = document.getElementById("selected-format-name").value;
+  const formatName = selectedFormatObj?.format_name || document.getElementById("selected-format-name").value;
   const showtimeStr = document.getElementById("selected-showtime-str").value;
   const intervalMinutes = parseFloat(document.getElementById("interval-select").value || 2.0);
 

@@ -307,7 +307,7 @@ class MonitoringScheduler:
 
         # If no shows are currently open
         if not candidate_shows:
-            status_msg = f"Bookings not yet opened for {target_date} matching '{format_filter or 'any'}'. Waiting..."
+            status_msg = f"Bookings not yet opened for '{monitor['movie_title']}' on {target_date} matching '{format_filter or 'any format'}'. Waiting..."
             update_monitor_status(monitor_id, "ACTIVE", status_msg)
             add_log(monitor_id, "WAITING", status_msg)
             return {"status": "WAITING", "message": status_msg}
