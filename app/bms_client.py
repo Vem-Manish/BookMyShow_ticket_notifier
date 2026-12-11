@@ -169,17 +169,12 @@ class BMSClient:
             "all": sorted_all
         }
 
-    def get_movies(self, city_slug: str = "hyderabad") -> List[Dict[str, Any]]:
-        """Fetch live movies playing or upcoming in a given city."""
-        url = f"https://in.bookmyshow.com/explore/movies-{city_slug}"
-        res = self.client.get(url, headers=DEFAULT_HEADERS)
-        if res.status_code != 200:
-            raise RuntimeError(f"Failed to fetch movies for {city_slug}: HTTP {res.status_code}")
-
+    def _extract_movies_from_html(self, html_text: str, is_upcoming: bool = False) -> List[Dict[str, Any]]:
+        """Extract movie entries from BMS explore page ld+json and anchor links."""
         movies: List[Dict[str, Any]] = []
 
-        # 1. Try application/ld+json schema extraction
-        matches = re.findall(r'<script\s+type="application/ld\+json">(.*?)</script>', res.text, re.DOTALL)
+        # 1. Try application/ld+json schema extraction (gives exact official movie titles)
+        matches = re.findall(r'<script\s+type="application/ld\+json">(.*?)</script>', html_text, re.DOTALL)
         for m in matches:
             if "ItemList" in m:
                 try:
@@ -187,7 +182,6 @@ class BMSClient:
                     for item in data.get("itemListElement", []):
                         item_url = item.get("url", "")
                         name = item.get("name", "")
-                        # e.g., https://in.bookmyshow.com/hyderabad/movies/scene/ET00516631
                         parts = item_url.strip("/").split("/")
                         event_code = parts[-1] if parts and parts[-1].startswith("ET") else ""
                         movie_slug = parts[-2] if len(parts) >= 2 else name.lower().replace(" ", "-")
@@ -197,17 +191,52 @@ class BMSClient:
                                 "title": name,
                                 "slug": movie_slug,
                                 "event_code": event_code,
-                                "url": item_url
+                                "url": item_url,
+                                "is_upcoming": is_upcoming,
                             })
                 except Exception as e:
                     logger.warning(f"Error parsing ld+json movies: {e}")
 
-        # Deduplicate
-        seen = set()
-        unique_movies = []
+        # 2. Extract additional movie URLs embedded in page HTML beyond the top 10 ld+json items
+        link_matches = re.findall(r'(https://in\.bookmyshow\.com)?(/[^"\'\s<>]+/movies/([a-z0-9-]+)/(ET\d{8}))', html_text)
+        for domain, rel_path, movie_slug, event_code in link_matches:
+            full_url = f"https://in.bookmyshow.com{rel_path}"
+            pretty_title = " ".join(word.capitalize() for word in movie_slug.split("-") if word)
+            movies.append({
+                "title": pretty_title,
+                "slug": movie_slug,
+                "event_code": event_code,
+                "url": full_url,
+                "is_upcoming": is_upcoming,
+            })
+
+        return movies
+
+    def get_movies(self, city_slug: str = "hyderabad") -> List[Dict[str, Any]]:
+        """Fetch live movies playing or upcoming in a given city."""
+        url = f"https://in.bookmyshow.com/explore/movies-{city_slug}"
+        res = self.client.get(url, headers=DEFAULT_HEADERS)
+        if res.status_code != 200:
+            raise RuntimeError(f"Failed to fetch movies for {city_slug}: HTTP {res.status_code}")
+
+        movies: List[Dict[str, Any]] = self._extract_movies_from_html(res.text, is_upcoming=False)
+
+        # Also pull upcoming releases in the city so users can set drop alerts early
+        try:
+            upcoming_url = f"https://in.bookmyshow.com/explore/upcoming-movies-{city_slug}"
+            up_res = self.client.get(upcoming_url, headers=DEFAULT_HEADERS)
+            if up_res.status_code == 200:
+                movies.extend(self._extract_movies_from_html(up_res.text, is_upcoming=True))
+        except Exception as e:
+            logger.debug(f"Upcoming movies fetch skipped for {city_slug}: {e}")
+
+        # Deduplicate by event_code and avoid duplicate format-variant slugs for the same title
+        seen_codes = set()
+        unique_movies: List[Dict[str, Any]] = []
         for m in movies:
-            if m["event_code"] not in seen:
-                seen.add(m["event_code"])
+            code = m["event_code"]
+            if code not in seen_codes:
+                seen_codes.add(code)
                 unique_movies.append(m)
 
         return unique_movies

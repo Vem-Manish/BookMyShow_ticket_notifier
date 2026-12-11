@@ -10,6 +10,7 @@ let selectedVenueName = "ALLU Cinemas: Kokapet";
 let selectedVenueSlug = "allu-cinemas-kokapet";
 let cachedCinemas = [];
 let cachedCinemaShowtimes = null;
+let cachedCityMovies = {};
 let selectedMovieObj = null;
 let selectedFormatObj = null;
 let currentRuleType = "ZONES";
@@ -626,6 +627,87 @@ function setPresetDate(preset) {
   onCinemaOrDateChanged();
 }
 
+function buildUnscheduledDropFormats(title, eventCode, cinemaShowtimes) {
+  const formats = [
+    {
+      format_name: "Any Format",
+      language: "Any",
+      dimension: "Any",
+      event_code: eventCode || "",
+      screen: "ANY SCREEN",
+      attributes: "Alert when any language or screen opens (Recommended)",
+      tags: [],
+      is_wait_for_drop: true,
+      shows: []
+    }
+  ];
+
+  const seenNames = new Set(["any format"]);
+  const cinemaMovies = cinemaShowtimes?.movies || [];
+
+  // Include formats/screens that this specific cinema already uses
+  cinemaMovies.forEach(cm => {
+    (cm.formats || []).forEach(f => {
+      const fname = (f.format_name || "").trim();
+      if (fname && !seenNames.has(fname.toLowerCase())) {
+        seenNames.add(fname.toLowerCase());
+        formats.push({
+          format_name: fname,
+          language: f.language || "",
+          dimension: f.dimension || "",
+          event_code: eventCode || "",
+          screen: f.screen || "ANY SCREEN",
+          attributes: f.attributes || "",
+          tags: f.tags || [],
+          is_wait_for_drop: true,
+          shows: []
+        });
+      }
+    });
+  });
+
+  // Add popular standard formats as quick choices if not already listed
+  const standardFormats = [
+    { format_name: "English • 3D", attributes: "Alert for English 3D shows" },
+    { format_name: "English • 2D", attributes: "Alert for English 2D shows" },
+    { format_name: "Telugu • 3D", attributes: "Alert for Telugu 3D shows" },
+    { format_name: "Telugu • 2D", attributes: "Alert for Telugu 2D shows" },
+    { format_name: "Hindi • 3D", attributes: "Alert for Hindi 3D shows" },
+    { format_name: "Hindi • 2D", attributes: "Alert for Hindi 2D shows" }
+  ];
+  standardFormats.forEach(sf => {
+    if (!seenNames.has(sf.format_name.toLowerCase())) {
+      seenNames.add(sf.format_name.toLowerCase());
+      formats.push({
+        format_name: sf.format_name,
+        event_code: eventCode || "",
+        screen: "ANY SCREEN",
+        attributes: sf.attributes,
+        tags: [],
+        is_wait_for_drop: true,
+        shows: []
+      });
+    }
+  });
+
+  return formats;
+}
+
+async function getCityMoviesCached(citySlug) {
+  if (cachedCityMovies[citySlug]) {
+    return cachedCityMovies[citySlug];
+  }
+  try {
+    const res = await fetch(`/api/movies?city_slug=${encodeURIComponent(citySlug)}`);
+    const data = await res.json();
+    const list = data.movies || [];
+    cachedCityMovies[citySlug] = list;
+    return list;
+  } catch (e) {
+    return [];
+  }
+}
+
 async function onCinemaOrDateChanged() {
   const theatreSelect = document.getElementById("theatre-select");
   const customVenue = document.getElementById("custom-theatre-code").value.trim().toUpperCase();
@@ -651,15 +733,22 @@ async function onCinemaOrDateChanged() {
   const loader = document.getElementById("movies-loader");
   const movieSelect = document.getElementById("movie-select");
   const noticeBox = document.getElementById("unopened-notice");
+  const customBox = document.getElementById("custom-movie-container");
+  const customInput = document.getElementById("custom-movie-title");
 
   loader.classList.remove("hidden");
   movieSelect.innerHTML = `<option value="">-- Checking schedule for ${selectedVenueName}... --</option>`;
   noticeBox.classList.add("hidden");
+  if (customBox) customBox.classList.add("hidden");
+  if (customInput) customInput.value = "";
 
   try {
     const url = `/api/cinema_showtimes?city_slug=${selectedCitySlug}&venue_code=${selectedVenueCode}&date_code=${dateCode}&venue_slug=${selectedVenueSlug}`;
-    const res = await fetch(url);
-    const data = await res.json();
+    const [showRes, cityMovies] = await Promise.all([
+      fetch(url),
+      getCityMoviesCached(selectedCitySlug)
+    ]);
+    const data = await showRes.json();
     cachedCinemaShowtimes = data;
 
     const movies = data.movies || [];
@@ -672,7 +761,7 @@ async function onCinemaOrDateChanged() {
           <i class="fa-solid fa-wand-magic-sparkles text-amber-400 mt-0.5"></i>
           <div>
             <strong class="text-amber-300">Bookings have not opened yet for this cinema on this date.</strong>
-            <p class="text-slate-300 mt-0.5">Showing <strong>predicted formats & screens</strong> based on this theatre's regular schedule. You can select your preferred format and set seat alerts now!</p>
+            <p class="text-slate-300 mt-0.5">Showing <strong>predicted formats &amp; screens</strong> based on this theatre's regular schedule, plus all city &amp; upcoming movies so you can set drop alerts now!</p>
           </div>
         </div>
       `;
@@ -680,62 +769,58 @@ async function onCinemaOrDateChanged() {
       noticeBox.classList.add("hidden");
     }
 
-    if (movies.length === 0) {
-      // Fallback: load city movies so user can still watch an unopened future date!
-      const cityMoviesRes = await fetch(`/api/movies?city_slug=${selectedCitySlug}`);
-      const cityMoviesData = await cityMoviesRes.json();
-      const cityMovies = cityMoviesData.movies || [];
+    const scheduledTitleSet = new Set(movies.map(m => (m.title || "").trim().toLowerCase()));
+    const otherCityMovies = cityMovies.filter(cm => {
+      const t = (cm.title || "").trim().toLowerCase();
+      return t && !scheduledTitleSet.has(t);
+    });
 
-      movieSelect.innerHTML = `<option value="">-- Select Movie to Auto-Watch when Bookings Open --</option>`;
-      cityMovies.forEach(m => {
+    movieSelect.innerHTML = `<option value="">-- Select Movie (${movies.length} at theatre, ${otherCityMovies.length} more in city) --</option>`;
+
+    if (movies.length > 0) {
+      const theatreGroup = document.createElement("optgroup");
+      theatreGroup.label = isPredicted
+        ? "⏳ Predicted / Regular Movies at This Theatre"
+        : "🎬 Currently Open at This Theatre";
+      movies.forEach(m => {
         const opt = document.createElement("option");
-        opt.value = JSON.stringify({
-          title: m.title,
-          formats: [
-            {
-              format_name: "Telugu • DOLBY CINEMA 3D",
-              event_code: m.event_code,
-              screen: "SCREEN 1",
-              attributes: "DOLBY CINEMA",
-              shows: []
-            },
-            {
-              format_name: "Telugu • 3D",
-              event_code: m.event_code,
-              screen: "SCREEN 2",
-              attributes: "LASER 4K ATMOS",
-              shows: []
-            },
-            {
-              format_name: "Any Format",
-              event_code: m.event_code,
-              screen: "SCREEN",
-              attributes: "Any format",
-              shows: []
-            }
-          ]
-        });
-        opt.textContent = `${m.title} (Auto-Watch Mode)`;
-        movieSelect.appendChild(opt);
+        opt.value = JSON.stringify(m);
+        const suffix = isPredicted ? "predicted formats" : "formats available";
+        opt.textContent = `${m.title} (${(m.formats || []).length} ${suffix})`;
+        if (m.title.toLowerCase().includes("ramayana")) {
+          opt.selected = true;
+        }
+        theatreGroup.appendChild(opt);
       });
-
-      onMovieSelected();
-      return;
+      movieSelect.appendChild(theatreGroup);
     }
 
-    movieSelect.innerHTML = `<option value="">-- Select Movie (${movies.length} movies available) --</option>`;
-    let defaultIdx = 0;
-    movies.forEach((m, idx) => {
-      const opt = document.createElement("option");
-      opt.value = JSON.stringify(m);
-      const suffix = isPredicted ? "predicted formats" : "formats available";
-      opt.textContent = `${m.title} (${m.formats.length} ${suffix})`;
-      if (m.title.toLowerCase().includes("ramayana")) {
-        opt.selected = true;
-        defaultIdx = idx;
-      }
-      movieSelect.appendChild(opt);
-    });
+    if (otherCityMovies.length > 0) {
+      const cityGroup = document.createElement("optgroup");
+      cityGroup.label = "🔔 Other & Upcoming Movies in City (Alert When Tickets Drop Here)";
+      otherCityMovies.forEach(m => {
+        const opt = document.createElement("option");
+        const dropMovieObj = {
+          title: m.title,
+          slug: m.slug,
+          event_code: m.event_code,
+          is_wait_for_drop: true,
+          formats: buildUnscheduledDropFormats(m.title, m.event_code, data)
+        };
+        opt.value = JSON.stringify(dropMovieObj);
+        opt.textContent = `${m.title}${m.is_upcoming ? " [Upcoming]" : ""} — Alert on Drop`;
+        cityGroup.appendChild(opt);
+      });
+      movieSelect.appendChild(cityGroup);
+    }
+
+    const customGroup = document.createElement("optgroup");
+    customGroup.label = "✏️ Movie Not Listed?";
+    const customOpt = document.createElement("option");
+    customOpt.value = "__CUSTOM__";
+    customOpt.textContent = "Type any upcoming movie name (e.g. Dune)…";
+    customGroup.appendChild(customOpt);
+    movieSelect.appendChild(customGroup);
 
     onMovieSelected();
   } catch (err) {
@@ -749,15 +834,127 @@ async function onCinemaOrDateChanged() {
 // ----------------------------------------------------
 // Step 4 & 5: Movie & All Formats Selection
 // ----------------------------------------------------
+function enableCustomMovieMode() {
+  const movieSelect = document.getElementById("movie-select");
+  const customBox = document.getElementById("custom-movie-container");
+  const customInput = document.getElementById("custom-movie-title");
+  if (movieSelect) movieSelect.value = "__CUSTOM__";
+  if (customBox) customBox.classList.remove("hidden");
+  if (customInput) customInput.focus();
+  onCustomMovieInput();
+}
+
+function disableCustomMovieMode() {
+  const movieSelect = document.getElementById("movie-select");
+  const customBox = document.getElementById("custom-movie-container");
+  const customInput = document.getElementById("custom-movie-title");
+  if (customBox) customBox.classList.add("hidden");
+  if (customInput) customInput.value = "";
+  if (movieSelect && movieSelect.value === "__CUSTOM__") {
+    movieSelect.value = "";
+  }
+  onMovieSelected();
+}
+
+function onCustomMovieInput() {
+  const raw = (document.getElementById("custom-movie-title")?.value || "").trim();
+  const noticeBox = document.getElementById("unopened-notice");
+  const dateVal = document.getElementById("target-date-input")?.value || "";
+
+  if (!raw) {
+    selectedMovieObj = null;
+    if (noticeBox) noticeBox.classList.add("hidden");
+    renderFormats(null);
+    return;
+  }
+
+  let title = raw;
+  let slug = "";
+  let eventCode = "";
+
+  // Extract movie details automatically if user pastes a BookMyShow movie URL
+  const bmsMatch = raw.match(/\/movies\/([a-z0-9-]+)\/(ET\d{8})/i);
+  if (bmsMatch) {
+    slug = bmsMatch[1];
+    eventCode = bmsMatch[2].toUpperCase();
+    title = slug.split("-").filter(Boolean).map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(" ");
+  } else {
+    // Check if the typed name matches a cached city movie to grab its official event_code
+    const cityList = cachedCityMovies[selectedCitySlug] || [];
+    const exactCityMatch = cityList.find(m => m.title.toLowerCase() === raw.toLowerCase());
+    if (exactCityMatch) {
+      title = exactCityMatch.title;
+      slug = exactCityMatch.slug;
+      eventCode = exactCityMatch.event_code;
+    }
+  }
+
+  selectedMovieObj = {
+    title,
+    slug: slug || title.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
+    event_code: eventCode,
+    is_wait_for_drop: true,
+    formats: buildUnscheduledDropFormats(title, eventCode, cachedCinemaShowtimes)
+  };
+
+  if (noticeBox) {
+    noticeBox.classList.remove("hidden");
+    noticeBox.innerHTML = `
+      <div class="flex items-start gap-2">
+        <i class="fa-solid fa-bell text-amber-400 mt-0.5"></i>
+        <div>
+          <strong class="text-amber-300">Drop Alert Mode for "${title}"</strong>
+          <p class="text-slate-300 mt-0.5">SeatWatch will check <strong>${selectedVenueName}</strong> on <strong>${dateVal}</strong> and notify you the exact second shows for "${title}" go live!</p>
+        </div>
+      </div>
+    `;
+  }
+
+  renderFormats(selectedMovieObj.formats);
+}
+
 function onMovieSelected() {
   const movieSelect = document.getElementById("movie-select");
+  const customBox = document.getElementById("custom-movie-container");
+  const noticeBox = document.getElementById("unopened-notice");
+  const dateVal = document.getElementById("target-date-input")?.value || "";
+
+  if (movieSelect.value === "__CUSTOM__") {
+    if (customBox) customBox.classList.remove("hidden");
+    const customInput = document.getElementById("custom-movie-title");
+    if (customInput) customInput.focus();
+    onCustomMovieInput();
+    return;
+  }
+
+  if (customBox) customBox.classList.add("hidden");
+
   if (!movieSelect.value) {
     selectedMovieObj = null;
-    renderFormats([]);
+    if (noticeBox && !(cachedCinemaShowtimes?.is_predicted || !cachedCinemaShowtimes?.is_open)) {
+      noticeBox.classList.add("hidden");
+    }
+    renderFormats(null);
     return;
   }
 
   selectedMovieObj = JSON.parse(movieSelect.value);
+
+  if (selectedMovieObj.is_wait_for_drop && noticeBox) {
+    noticeBox.classList.remove("hidden");
+    noticeBox.innerHTML = `
+      <div class="flex items-start gap-2">
+        <i class="fa-solid fa-bell text-amber-400 mt-0.5"></i>
+        <div>
+          <strong class="text-amber-300">"${selectedMovieObj.title}" has not opened at ${selectedVenueName} on ${dateVal} yet.</strong>
+          <p class="text-slate-300 mt-0.5">SeatWatch will watch this theatre every few minutes and alert you the exact second tickets drop!</p>
+        </div>
+      </div>
+    `;
+  } else if (noticeBox && cachedCinemaShowtimes?.is_open && !cachedCinemaShowtimes?.is_predicted) {
+    noticeBox.classList.add("hidden");
+  }
+
   renderFormats(selectedMovieObj.formats || []);
 }
 
@@ -765,6 +962,20 @@ function renderFormats(formats) {
   const container = document.getElementById("formats-cards-container");
   container.innerHTML = "";
   const seatMapSection = document.getElementById("seat-map-section");
+
+  if (formats === null) {
+    container.innerHTML = `
+      <div style="font-size:12px;color:var(--text-ash);grid-column:1/-1;padding:22px;background:rgba(0,0,0,0.4);border:1px dashed rgba(255,255,255,0.1);border-radius:var(--radius-md);text-align:center">
+        Please select a movie above — or type any upcoming movie name like <strong>Dune</strong> — to choose formats and screens.
+      </div>
+    `;
+    document.getElementById("selected-event-code").value = "";
+    document.getElementById("selected-format-name").value = "";
+    document.getElementById("selected-session-id").value = "";
+    document.getElementById("selected-showtime-str").value = "";
+    if (seatMapSection) seatMapSection.classList.add("hidden");
+    return;
+  }
 
   if (formats.length === 0) {
     container.innerHTML = `
@@ -883,7 +1094,7 @@ function renderFormats(formats) {
         <div class="format-card-bottom">
           <div class="unopened-status-row">
             <span class="unopened-future-badge">
-              <i class="fa-solid fa-clock"></i> Unopened Future Date
+              <i class="fa-solid fa-clock"></i> ${f.is_wait_for_drop ? "Waiting for Drop" : "Unopened Future Date"}
             </span>
             <span class="unopened-ready-badge">
               <span class="dot"></span> Auto-Alert Ready
@@ -1414,7 +1625,7 @@ async function createMonitorHandler() {
     city_code: selectedCityCode,
     city_slug: selectedCitySlug,
     movie_title: selectedMovieObj.title,
-    movie_slug: selectedMovieObj.title.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
+    movie_slug: selectedMovieObj.slug || selectedMovieObj.title.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
     event_code: eventCode || "ET_DYNAMIC",
     venue_name: selectedVenueName,
     venue_code: selectedVenueCode,
@@ -1437,11 +1648,10 @@ async function createMonitorHandler() {
     if (result.success) {
       
       let ruleDesc = "Preferred seats";
-      if (currentRuleType === "MULTI_SELECTION") {
-        ruleDesc = rulePayload.selections?.length ? `${rulePayload.selections.length} Selection Block(s)` : "Multi-Row Range";
-      } else if (currentRuleType === "ROW_SEAT_COUNT") {
-        ruleDesc = `Row ${rulePayload.row}: ${rulePayload.min_seats} seats`;
-      } else if (currentRuleType === "SPECIFIC_SEATS") {
+      if (currentRuleType === "ZONES" || currentRuleType === "MULTI_SELECTION") {
+        const count = rulePayload.zones?.length || rulePayload.selections?.length || 1;
+        ruleDesc = `${count} Seat Selection(s)`;
+      } else if (currentRuleType === "EXACT" || currentRuleType === "SPECIFIC_SEATS") {
         ruleDesc = `Seats: ${(rulePayload.seats || []).join(", ")}`;
       } else if (currentRuleType === "BOOKING_OPEN") {
         ruleDesc = "Booking Opening Alert";
@@ -1456,7 +1666,7 @@ async function createMonitorHandler() {
         rule_summary: ruleDesc
       });
     } else {
-      showAlert("Error creating monitor: " + result.message, "error");
+      showAlert("Error creating monitor: " + (result.detail || result.message || "Unknown error"), "error");
     }
   } catch (err) {
     showAlert("Failed to create monitor: " + err.message, "error");

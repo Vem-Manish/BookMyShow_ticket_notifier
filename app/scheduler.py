@@ -25,6 +25,39 @@ logger = logging.getLogger(__name__)
 
 
 
+def _normalize_movie_title(title: str) -> str:
+    """Normalize a movie title for flexible drop matching."""
+    t = (title or "").lower()
+    t = re.sub(r"\([^)]*\)", " ", t)
+    t = re.sub(r"[^a-z0-9]+", " ", t)
+    return " ".join(t.split())
+
+
+def movie_title_matches(
+    target_title: str,
+    candidate_title: str,
+    target_event_code: str = "",
+    candidate_formats: Optional[List[Dict[str, Any]]] = None,
+) -> bool:
+    """Match a watched movie against a live theatre movie entry."""
+    clean_target = _normalize_movie_title(target_title)
+    clean_cand = _normalize_movie_title(candidate_title)
+
+    if clean_target and clean_cand:
+        if clean_target == clean_cand or clean_target in clean_cand:
+            return True
+
+    # Allow event code match when user selected an exact BMS movie entry
+    if target_event_code and target_event_code.startswith("ET") and target_event_code != "ET_DYNAMIC":
+        t_code = target_event_code.strip().lower()
+        for f in (candidate_formats or []):
+            f_code = (f.get("event_code") or "").strip().lower()
+            if f_code and f_code == t_code:
+                return True
+
+    return False
+
+
 def format_matches(
     f_name: str,
     f_attr: str,
@@ -34,10 +67,6 @@ def format_matches(
     event_code: str
 ) -> bool:
     if not format_filter or format_filter.lower() in ["any format", "all", ""]:
-        return True
-
-    # 1. Direct event code match
-    if event_code and f_event and event_code.strip().lower() == f_event.strip().lower():
         return True
 
     norm_filter = format_filter.lower().replace("•", " ").replace("-", " ")
@@ -52,6 +81,10 @@ def format_matches(
     haystack_lang = next((lang for lang in languages if lang in haystack), None)
     if filter_lang and haystack_lang and filter_lang != haystack_lang:
         return False
+
+    # 1. Direct event code match (safe after language check)
+    if event_code and f_event and event_code.strip().lower() == f_event.strip().lower():
+        return True
 
     # 2. Substring matching in both directions
     if norm_filter in haystack or (norm_name and norm_name in norm_filter) or (norm_attr and norm_attr in norm_filter):
@@ -183,11 +216,12 @@ class MonitoringScheduler:
                     err_msg = c_data.get("message") or "BMS connection pending"
                     logger.warning(f"Cinema showtimes check rate-limited or challenged: {err_msg}")
                 elif c_data.get("is_open") and not c_data.get("is_predicted"):
-                    movie_target = monitor["movie_title"].strip().lower()
+                    movie_target = monitor["movie_title"].strip()
                     for m in c_data.get("movies", []):
-                        m_title = (m.get("title") or "").strip().lower()
-                        if movie_target in m_title or m_title in movie_target:
-                            for f in m.get("formats", []):
+                        m_title = (m.get("title") or "").strip()
+                        m_formats = m.get("formats", [])
+                        if movie_title_matches(movie_target, m_title, event_code, m_formats):
+                            for f in m_formats:
                                 f_name = f.get("format_name") or ""
                                 f_attr = f.get("attributes") or ""
                                 f_screen = f.get("screen") or ""
@@ -208,8 +242,8 @@ class MonitoringScheduler:
             except Exception as e:
                 logger.warning(f"Cinema showtimes check warning: {e}")
 
-        # 2. Movie-centric lookup fallback
-        if not candidate_shows:
+        # 2. Movie-centric lookup fallback (only when monitor has a real BMS ET event code)
+        if not candidate_shows and event_code and event_code.startswith("ET") and event_code != "ET_DYNAMIC":
             try:
                 st_data = self.bms.get_theatres_and_showtimes(
                     city_slug=city_slug,

@@ -361,6 +361,29 @@ class TestSeatWatchSystem(unittest.TestCase):
         self.client.delete(f"/api/monitors/{mon_b_id}")
         print("[OK] Telegram watcher creation gating & multi-user isolation verified.")
 
+    def test_15_unscheduled_movie_drop_matching(self):
+        from app.scheduler import format_matches, movie_title_matches
+
+        # Custom short name ("Dune") matches full title ("Dune: Part Three")
+        self.assertTrue(movie_title_matches("Dune", "Dune: Part Three"))
+        # Exact full title matches itself, but does NOT falsely match shorter "Dune" re-release
+        self.assertTrue(movie_title_matches("Dune: Part Three", "Dune: Part Three"))
+        self.assertFalse(movie_title_matches("Dune: Part Three", "Dune"))
+
+        # Language safety must hold even when parent event_code matches
+        self.assertFalse(
+            format_matches("Hindi • 2D", "Standard", "SCREEN 1", "ET00491771", "Telugu • 3D", "ET00491771")
+        )
+        self.assertTrue(
+            format_matches("English • 3D", "IMAX", "SCREEN 1", "ET00491771", "Any Format", "ET00491771")
+        )
+
+        # Frontend serves custom movie input and city drop UI
+        resp = self.client.get("/")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn(b"custom-movie-title", resp.content)
+        print("[OK] Unscheduled movie drop matching & custom movie UI verified.")
+
 
 if __name__ == "__main__":
     unittest.main()

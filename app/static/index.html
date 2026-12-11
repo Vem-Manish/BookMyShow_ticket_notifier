@@ -237,18 +237,37 @@
 
           <!-- REEL 04: Movie Selection -->
           <div>
-            <div class="flex items-center justify-between mb-2">
+            <div class="flex items-center justify-between mb-2" style="gap:10px;flex-wrap:wrap">
               <label class="reel-step-label">
                 <span class="reel-badge">4</span>
                 Step 4: Choose Movie
               </label>
-              <span id="movies-loader" class="hidden" style="font-size:11px;color:var(--velvet-bright);font-weight:600">
-                <i class="fa-solid fa-circle-notch fa-spin"></i> Checking cinema schedule…
-              </span>
+              <div class="flex items-center gap-3">
+                <span id="movies-loader" class="hidden" style="font-size:11px;color:var(--velvet-bright);font-weight:600">
+                  <i class="fa-solid fa-circle-notch fa-spin"></i> Checking cinema schedule…
+                </span>
+                <button type="button" id="toggle-custom-movie-btn" onclick="enableCustomMovieMode()" class="btn btn-secondary btn-sm" style="font-size:11px;padding:4px 10px">
+                  <i class="fa-solid fa-pen-to-square"></i> Can't see your movie? Type name
+                </button>
+              </div>
             </div>
             <select id="movie-select" class="form-select" onchange="onMovieSelected()">
               <option value="">— Select Cinema and Date first —</option>
             </select>
+            <div id="custom-movie-container" class="hidden" style="margin-top:10px;padding:12px 14px;background:rgba(0,0,0,0.45);border:1px solid rgba(212,175,55,0.35);border-radius:var(--radius-md)">
+              <div class="flex items-center justify-between gap-2 mb-2">
+                <span style="font-size:11px;font-weight:700;color:var(--gold-bright)">
+                  <i class="fa-solid fa-wand-magic-sparkles"></i> Watch Any Upcoming / Unlisted Movie
+                </span>
+                <button type="button" onclick="disableCustomMovieMode()" style="font-size:11px;color:var(--text-silver);background:none;border:none;cursor:pointer;text-decoration:underline">
+                  Back to movie list
+                </button>
+              </div>
+              <input type="text" id="custom-movie-title" placeholder="Type movie name (e.g. Dune, Dune: Part Three) or paste BookMyShow movie link" class="form-input" oninput="onCustomMovieInput()">
+              <p style="font-size:11px;color:var(--text-ash);margin-top:6px">
+                SeatWatch will check this theatre on your selected date and notify you as soon as shows matching this movie drop.
+              </p>
+            </div>
             <div id="unopened-notice" class="hidden" style="margin-top:10px;padding:12px 16px;background:rgba(212,175,55,0.1);border:1px solid rgba(212,175,55,0.3);border-radius:var(--radius-md);color:var(--gold-bright);font-size:12px;display:flex;align-items:center;gap:10px">
               <i class="fa-solid fa-clock" style="font-size:16px;flex-shrink:0"></i>
               <span>Bookings have not opened yet for this cinema on this date. SeatWatch will automatically check BookMyShow in the background until tickets go live!</span>
